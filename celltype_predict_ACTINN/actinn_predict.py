@@ -67,14 +67,16 @@ def celltype_predict_actinn(adata:AnnData, train_data_path:str, outpath:str, tra
     test_predict.columns = barcode
     test_predict.to_csv(os.path.join(outpath,train_data_save_name+"_predicted_probabilities.txt"), sep="\t")
     pp_max_df = pd.DataFrame(test_predict.max(), columns=['celltype_probability'])
-    adata.obs[output_label_name+'_probability'] = pp_max_df['celltype_probability']
+    # Preserve original adata.obs order by using loc to align indices
+    adata.obs[output_label_name+'_probability'] = pp_max_df.loc[adata.obs.index, 'celltype_probability']
     test_predict = au.predict(test_set, parameters)
     predicted_label = []
     for i in range(len(test_predict)):
         predicted_label.append(label_to_type_dict[test_predict[i]])
     predicted_label = pd.DataFrame({output_label_name:predicted_label}, index=barcode)
     predicted_label.to_csv(os.path.join(outpath,output_label_name+"_predicted_label.txt"), sep="\t", index=False)
-    adata.obs = adata.obs.merge(predicted_label, how='outer', left_index=True, right_index=True)
+    # Preserve original adata.obs order by using loc to align indices
+    adata.obs[output_label_name] = predicted_label.loc[adata.obs.index, output_label_name]
     if output_h5ad:
         adata.write_h5ad(os.path.join(outpath,"predicted_label.h5ad"))
 
