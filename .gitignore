@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.egg
+build/
+dist/
+
+# Virtual environments
+.venv/
+.venv-*/
+venv/
+env/
+
+# Tooling / OS
+.pytest_cache/
+.ipynb_checkpoints/
+.DS_Store
+
+# Data / model artifacts
+*.h5ad
+*.npz
+*.ckpt
+results/
+predicted_*.txt

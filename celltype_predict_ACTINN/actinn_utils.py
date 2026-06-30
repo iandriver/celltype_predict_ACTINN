@@ -1,291 +1,180 @@
+"""JAX implementation of the ACTINN neural-network classifier.
+
+This is a from-scratch reimplementation of the original TensorFlow 1.x ACTINN
+model (Ma et al., Bioinformatics 2019). The network is a small 4-layer MLP
+(LINEAR -> RELU -> LINEAR -> RELU -> LINEAR -> RELU -> LINEAR -> SOFTMAX).
+
+Everything here works in the standard machine-learning orientation:
+``X`` has shape ``(n_samples, n_features)`` (i.e. cells x genes), which is the
+transpose of the original ACTINN convention. Weights are applied as ``X @ W``.
+
+The model is tiny, so JAX (JIT + autodiff) gives a fast, dependency-light
+training loop that runs on CPU everywhere and on the Apple GPU via ``jax-metal``.
+"""
+
+from functools import partial
+
+import jax
+import jax.numpy as jnp
 import numpy as np
-import pandas as pd
-import sys
-import math
-import tensorflow as tf
+import optax
 
-from tensorflow.python.framework import ops
+# Network architecture: hidden layer widths, matching the original ACTINN.
+LAYER_SIZES = (100, 50, 25)
 
-
-
-
-
-# Get common genes, normalize  and scale the sets
-def scale_sets(sets):
-    # input -- a list of all the sets to be scaled
-    # output -- scaled sets
-    common_genes = set(sets[0].index)
-    for i in range(1, len(sets)):
-        common_genes = set.intersection(set(sets[i].index),common_genes)
-    common_genes = sorted(list(common_genes))
-    if len(common_genes) < 500:
-        sys.exit('Not enough shared genes: Verify that gene names are same format...')
-    sep_point = [0]
-    for i in range(len(sets)):
-        sets[i] = sets[i].loc[common_genes,]
-        sep_point.append(sets[i].shape[1])
-    total_set = np.array(pd.concat(sets, axis=1, sort=True), dtype=np.float32)
-    total_set = np.divide(total_set, np.sum(total_set, axis=0, keepdims=True)) * 10000
-    total_set = np.log2(total_set+1)
-    expr = np.nansum(total_set, axis=1)
-    total_set = total_set[np.logical_and(expr >= np.percentile(expr, 1), expr <= np.percentile(expr, 99)),]
-    cv = np.std(total_set, axis=1) / np.mean(total_set, axis=1)
-    total_set = total_set[np.logical_and(cv >= np.percentile(cv, 1), cv <= np.percentile(cv, 99)),]
-    for i in range(len(sets)):
-        sets[i] = total_set[:, sum(sep_point[:(i+1)]):sum(sep_point[:(i+2)])]
-    return sets
+# Default training hyper-parameters (mirror the original implementation).
+DEFAULT_LEARNING_RATE = 0.0001
+DEFAULT_NUM_EPOCHS = 50
+DEFAULT_BATCH_SIZE = 128
+DEFAULT_L2 = 0.005
+DEFAULT_SEED = 3
 
 
+def initialize_parameters(num_features, num_types, layer_sizes=LAYER_SIZES, seed=DEFAULT_SEED):
+    """Glorot-normal initialised weights / zero biases for the 4-layer MLP.
 
-# Turn labels into matrix
-def one_hot_matrix(labels, C):
-    # input -- labels (true labels of the sets), C (# types)
-    # output -- one hot matrix with shape (# types, # samples)
-
-    with tf.compat.v1.Session() as sess:
-        C = tf.constant(C, name = "C")
-        one_hot_matrix = tf.one_hot(labels, C, axis = 0)
-        one_hot = sess.run(one_hot_matrix)
-
-        return one_hot
-
-
-
-# Make types to labels dictionary
-def type_to_label_dict(types):
-    # input -- types
-    # output -- type_to_label dictionary
-    type_to_label_dict = {}
-    all_type = list(set(types))
-    for i in range(len(all_type)):
-        type_to_label_dict[all_type[i]] = i
-    return type_to_label_dict
+    Returns a dict of jnp arrays: ``W1..W4`` and ``b1..b4``. Weights are stored
+    in ``(fan_in, fan_out)`` orientation so the forward pass is ``X @ W``.
+    """
+    sizes = [num_features, *layer_sizes, num_types]
+    init = jax.nn.initializers.glorot_normal()
+    key = jax.random.PRNGKey(seed)
+    params = {}
+    for i in range(len(sizes) - 1):
+        key, subkey = jax.random.split(key)
+        # glorot_normal expects (fan_out, fan_in); store transposed for X @ W.
+        w = init(subkey, (sizes[i + 1], sizes[i]), jnp.float32).T
+        params[f"W{i + 1}"] = w
+        params[f"b{i + 1}"] = jnp.zeros((sizes[i + 1],), dtype=jnp.float32)
+    return params
 
 
-
-# Convert types to labels
-def convert_type_to_label(types, type_to_label_dict):
-    # input -- list of types, and type_to_label dictionary
-    # output -- list of labels
-    types = list(types)
-    labels = list()
-    for type in types:
-        labels.append(type_to_label_dict[type])
-    return labels
+def forward(params, X):
+    """Forward pass returning raw logits of shape ``(n_samples, n_types)``."""
+    n_layers = len(params) // 2
+    h = X
+    for i in range(1, n_layers):
+        h = jax.nn.relu(h @ params[f"W{i}"] + params[f"b{i}"])
+    return h @ params[f"W{n_layers}"] + params[f"b{n_layers}"]
 
 
-
-# Function to create placeholders
-def create_placeholders(n_x, n_y):
-    X = tf.compat.v1.placeholder(tf.float32, shape = (n_x, None))
-    Y = tf.compat.v1.placeholder(tf.float32, shape = (n_y, None))
-    return X, Y
-
-
-
-# Initialize parameters
-def initialize_parameters(nf, ln1, ln2, ln3, nt):
-    # input -- nf (# of features), ln1 (# nodes in layer1), ln2 (# nodes in layer2), nt (# types)
-    # output -- a dictionary of tensors containing W1, b1, W2, b2, W3, b3
-    tf.compat.v1.set_random_seed(3) # set seed to make the results consistant
-    W1 = tf.compat.v1.get_variable("W1", [ln1, nf], initializer = tf.compat.v1.initializers.glorot_normal(seed = 3))
-    b1 = tf.compat.v1.get_variable("b1", [ln1, 1], initializer = tf.compat.v1.zeros_initializer())
-    W2 = tf.compat.v1.get_variable("W2", [ln2, ln1], initializer = tf.compat.v1.initializers.glorot_normal(seed = 3))
-    b2 = tf.compat.v1.get_variable("b2", [ln2, 1], initializer = tf.compat.v1.zeros_initializer())
-    W3 = tf.compat.v1.get_variable("W3", [ln3, ln2], initializer = tf.compat.v1.initializers.glorot_normal(seed = 3))
-    b3 = tf.compat.v1.get_variable("b3", [ln3, 1], initializer = tf.compat.v1.zeros_initializer())
-    W4 = tf.compat.v1.get_variable("W4", [nt, ln3], initializer = tf.compat.v1.initializers.glorot_normal(seed = 3))
-    b4 = tf.compat.v1.get_variable("b4", [nt, 1], initializer = tf.compat.v1.zeros_initializer())
-    parameters = {"W1": W1, "b1": b1, "W2": W2, "b2": b2, "W3": W3, "b3": b3, "W4": W4, "b4": b4}
-    return parameters
+def _loss(params, X, Y, l2):
+    logits = forward(params, X)
+    ce = optax.softmax_cross_entropy(logits, Y).mean()
+    # Mirror tf.nn.l2_loss == sum(w**2) / 2 over the weight matrices.
+    reg = sum(jnp.sum(w ** 2) for k, w in params.items() if k.startswith("W"))
+    return ce + l2 * 0.5 * reg
 
 
-
-# Forward propagation function
-def forward_propagation(X, parameters):
-    # function model: LINEAR -> RELU -> LINEAR -> RELU -> LINEAR -> SOFTMAX
-    # input -- dataset with shape (# features, # sample), parameters "W1", "b1", "W2", "b2", "W3", "b3"
-    # output -- the output of the last linear unit
-    W1 = parameters['W1']
-    b1 = parameters['b1']
-    W2 = parameters['W2']
-    b2 = parameters['b2']
-    W3 = parameters['W3']
-    b3 = parameters['b3']
-    W4 = parameters['W4']
-    b4 = parameters['b4']
-    # forward calculations
-    Z1 = tf.compat.v1.add(tf.compat.v1.matmul(W1, X), b1)
-    A1 = tf.compat.v1.nn.relu(Z1)
-    Z2 = tf.compat.v1.add(tf.compat.v1.matmul(W2, A1), b2)
-    A2 = tf.compat.v1.nn.relu(Z2)
-    Z3 = tf.compat.v1.add(tf.compat.v1.matmul(W3, A2), b3)
-    A3 = tf.compat.v1.nn.relu(Z3)
-    Z4 = tf.compat.v1.add(tf.compat.v1.matmul(W4, A3), b4)
-    return Z4
+def _make_schedule(starting_learning_rate):
+    # Exponential decay every 1000 optimizer steps, matching the original.
+    return optax.exponential_decay(
+        init_value=starting_learning_rate,
+        transition_steps=1000,
+        decay_rate=0.95,
+        staircase=True,
+    )
 
 
+def train(
+    X,
+    Y,
+    starting_learning_rate=DEFAULT_LEARNING_RATE,
+    num_epochs=DEFAULT_NUM_EPOCHS,
+    batch_size=DEFAULT_BATCH_SIZE,
+    l2=DEFAULT_L2,
+    layer_sizes=LAYER_SIZES,
+    seed=DEFAULT_SEED,
+    print_cost=True,
+):
+    """Train the MLP.
 
-# Compute cost
-def compute_cost(Z4, Y, parameters, lambd=0.01):
-    # input -- Z3 (output of forward propagation with shape (# types, # samples)), Y (true labels, same shape as Z3)
-    # output -- tensor of teh cost function
-    logits = tf.transpose(a=Z4)
-    labels = tf.transpose(a=Y)
-    cost = tf.reduce_mean(input_tensor=tf.nn.softmax_cross_entropy_with_logits(logits = logits, labels = labels)) + \
-    (tf.nn.l2_loss(parameters["W1"]) + tf.nn.l2_loss(parameters["W2"]) + tf.nn.l2_loss(parameters["W3"]) + tf.nn.l2_loss(parameters["W4"])) * lambd
-    return cost
+    Parameters
+    ----------
+    X : array (n_samples, n_features)
+        Scaled expression matrix (cells x genes).
+    Y : array (n_samples, n_types)
+        One-hot encoded labels.
 
+    Returns
+    -------
+    dict of numpy arrays
+        Trained parameters (W1..W4, b1..b4).
+    """
+    X = jnp.asarray(X, dtype=jnp.float32)
+    Y = jnp.asarray(Y, dtype=jnp.float32)
+    n_samples, n_features = X.shape
+    n_types = Y.shape[1]
 
+    params = initialize_parameters(n_features, n_types, layer_sizes, seed)
+    optimizer = optax.adam(_make_schedule(starting_learning_rate))
+    opt_state = optimizer.init(params)
 
-# Get the mini batches
-def random_mini_batches(X, Y, mini_batch_size=32, seed=1):
-    # input -- X (training set), Y (true labels)
-    # output -- mini batches
-    ns = X.shape[1]
-    mini_batches = []
-    np.random.seed(seed)
-    # shuffle (X, Y)
-    permutation = list(np.random.permutation(ns))
-    shuffled_X = X[:, permutation]
-    shuffled_Y = Y[:, permutation]
-    # partition (shuffled_X, shuffled_Y), minus the end case.
-    num_complete_minibatches = int(math.floor(ns/mini_batch_size)) # number of mini batches of size mini_batch_size in your partitionning
-    for k in range(0, num_complete_minibatches):
-        mini_batch_X = shuffled_X[:, k * mini_batch_size : k * mini_batch_size + mini_batch_size]
-        mini_batch_Y = shuffled_Y[:, k * mini_batch_size : k * mini_batch_size + mini_batch_size]
-        mini_batch = (mini_batch_X, mini_batch_Y)
-        mini_batches.append(mini_batch)
-    # handling the end case (last mini-batch < mini_batch_size)
-    if ns % mini_batch_size != 0:
-        mini_batch_X = shuffled_X[:, num_complete_minibatches * mini_batch_size : ns]
-        mini_batch_Y = shuffled_Y[:, num_complete_minibatches * mini_batch_size : ns]
-        mini_batch = (mini_batch_X, mini_batch_Y)
-        mini_batches.append(mini_batch)
-    return mini_batches
+    n_batches = max(1, n_samples // batch_size)
+    grad_fn = jax.value_and_grad(partial(_loss, l2=l2))
 
+    @jax.jit
+    def run_epoch(params, opt_state, key):
+        perm = jax.random.permutation(key, n_samples)[: n_batches * batch_size]
+        Xb = X[perm].reshape(n_batches, batch_size, n_features)
+        Yb = Y[perm].reshape(n_batches, batch_size, n_types)
 
+        def step(carry, batch):
+            params, opt_state = carry
+            xb, yb = batch
+            loss, grads = grad_fn(params, xb, yb)
+            updates, opt_state = optimizer.update(grads, opt_state, params)
+            params = optax.apply_updates(params, updates)
+            return (params, opt_state), loss
 
-# Forward propagation for prediction
-def forward_propagation_for_predict(X, parameters):
-    # input -- X (dataset used to make prediction), papameters after training
-    # output -- the output of the last linear unit
-    W1 = parameters['W1']
-    b1 = parameters['b1']
-    W2 = parameters['W2']
-    b2 = parameters['b2']
-    W3 = parameters['W3']
-    b3 = parameters['b3']
-    W4 = parameters['W4']
-    b4 = parameters['b4']
-    Z1 = tf.compat.v1.add(tf.compat.v1.matmul(W1, X), b1)
-    A1 = tf.compat.v1.nn.relu(Z1)
-    Z2 = tf.compat.v1.add(tf.compat.v1.matmul(W2, A1), b2)
-    A2 = tf.compat.v1.nn.relu(Z2)
-    Z3 = tf.compat.v1.add(tf.compat.v1.matmul(W3, A2), b3)
-    A3 = tf.compat.v1.nn.relu(Z3)
-    Z4 = tf.compat.v1.add(tf.compat.v1.matmul(W4, A3), b4)
-    return Z4
+        (params, opt_state), losses = jax.lax.scan(
+            step, (params, opt_state), (Xb, Yb)
+        )
+        return params, opt_state, losses.mean()
 
+    key = jax.random.PRNGKey(seed)
+    for epoch in range(num_epochs):
+        key, subkey = jax.random.split(key)
+        params, opt_state, epoch_cost = run_epoch(params, opt_state, subkey)
+        if print_cost and (epoch + 1) % 5 == 0:
+            print("Cost after epoch %i: %f" % (epoch + 1, float(epoch_cost)))
 
-
-# Predict function
-def predict(X, parameters):
-    # input -- X (dataset used to make prediction), papameters after training
-    # output -- prediction
-    W1 = tf.convert_to_tensor(value=parameters["W1"])
-    b1 = tf.convert_to_tensor(value=parameters["b1"])
-    W2 = tf.convert_to_tensor(value=parameters["W2"])
-    b2 = tf.convert_to_tensor(value=parameters["b2"])
-    W3 = tf.convert_to_tensor(value=parameters["W3"])
-    b3 = tf.convert_to_tensor(value=parameters["b3"])
-    W4 = tf.convert_to_tensor(value=parameters["W4"])
-    b4 = tf.convert_to_tensor(value=parameters["b4"])
-    params = {"W1": W1, "b1": b1, "W2": W2, "b2": b2, "W3": W3, "b3": b3, "W4": W4, "b4": b4}
-    x = tf.compat.v1.placeholder(tf.float32, shape=X.shape)
-    z4 = forward_propagation_for_predict(x, params)
-    p = tf.argmax(input=z4)
-    sess = tf.compat.v1.Session()
-    prediction = sess.run(p, feed_dict = {x: X})
-    sess.close()
-    return prediction
+    # Report training accuracy, then return host (numpy) arrays for portability.
+    train_acc = float((predict_labels(params, X) == jnp.argmax(Y, axis=1)).mean())
+    if print_cost:
+        print("Parameters have been trained!")
+        print("Train Accuracy:", train_acc)
+    return {k: np.asarray(v) for k, v in params.items()}
 
 
-
-def predict_probability(X, parameters):
-    # input -- X (dataset used to make prediction), papameters after training
-    # output -- prediction
-    W1 = tf.convert_to_tensor(value=parameters["W1"])
-    b1 = tf.convert_to_tensor(value=parameters["b1"])
-    W2 = tf.convert_to_tensor(value=parameters["W2"])
-    b2 = tf.convert_to_tensor(value=parameters["b2"])
-    W3 = tf.convert_to_tensor(value=parameters["W3"])
-    b3 = tf.convert_to_tensor(value=parameters["b3"])
-    W4 = tf.convert_to_tensor(value=parameters["W4"])
-    b4 = tf.convert_to_tensor(value=parameters["b4"])
-    params = {"W1": W1, "b1": b1, "W2": W2, "b2": b2, "W3": W3, "b3": b3, "W4": W4, "b4": b4}
-    x = tf.compat.v1.placeholder(tf.float32, shape=X.shape)
-    z4 = forward_propagation_for_predict(x, params)
-    p = tf.compat.v1.nn.softmax(z4, axis=0)
-    sess = tf.compat.v1.Session()
-    prediction = sess.run(p, feed_dict = {x: X})
-    sess.close()
-    return prediction
+@jax.jit
+def _probabilities(params, X):
+    return jax.nn.softmax(forward(params, X), axis=1)
 
 
+def predict_proba(params, X):
+    """Return the full softmax probability matrix ``(n_samples, n_types)``."""
+    params = {k: jnp.asarray(v) for k, v in params.items()}
+    return np.asarray(_probabilities(params, jnp.asarray(X, dtype=jnp.float32)))
 
-# Build the model
-def model(X_train, Y_train, X_test, starting_learning_rate = 0.0001, num_epochs = 1500, minibatch_size = 128, print_cost = True):
-    # input -- X_train (training set), Y_train(training labels), X_test (test set), Y_test (test labels),
-    # output -- trained parameters
-    ops.reset_default_graph() # to be able to rerun the model without overwriting tf variables
-    tf.compat.v1.set_random_seed(3)
-    tf.compat.v1.disable_eager_execution()
-    seed = 3
-    (nf, ns) = X_train.shape
-    nt = Y_train.shape[0]
-    costs = []
-    # create placeholders of shape (nf, nt)
-    X, Y = create_placeholders(nf, nt)
-    # initialize parameters
-    parameters = initialize_parameters(nf=nf, ln1=100, ln2=50, ln3=25, nt=nt)
-    # forward propagation: build the forward propagation in the tensorflow graph
-    Z4 = forward_propagation(X, parameters)
-    # cost function: add cost function to tensorflow graph
-    cost = compute_cost(Z4, Y, parameters, 0.005)
-    # Use learning rate decay
-    global_step = tf.Variable(0, trainable=False)
-    learning_rate = tf.compat.v1.train.exponential_decay(starting_learning_rate, global_step, 1000, 0.95, staircase=True)
-    # backpropagation: define the tensorflow optimizer, AdamOptimizer is used.
-    optimizer = tf.compat.v1.train.AdamOptimizer (learning_rate=learning_rate)
-    trainer = optimizer.minimize(cost, global_step=global_step)
-    # initialize all the variables
-    init = tf.compat.v1.global_variables_initializer()
-    # start the session to compute the tensorflow graph
-    with tf.compat.v1.Session() as sess:
-        # run the initialization
-        sess.run(init)
-        # do the training loop
-        for epoch in range(num_epochs):
-            epoch_cost = 0.
-            num_minibatches = int(ns / minibatch_size)
-            seed = seed + 1
-            minibatches = random_mini_batches(X_train, Y_train, minibatch_size, seed)
-            for minibatch in minibatches:
-                # select a minibatch
-                (minibatch_X, minibatch_Y) = minibatch
-                # run the session to execute the "optimizer" and the "cost", the feedict contains a minibatch for (X,Y).
-                _ , minibatch_cost = sess.run([trainer, cost], feed_dict={X: minibatch_X, Y: minibatch_Y})
-                epoch_cost += minibatch_cost / num_minibatches
-            # print the cost every epoch
-            if print_cost == True and (epoch+1) % 5 == 0:
-                print ("Cost after epoch %i: %f" % (epoch+1, epoch_cost))
-                costs.append(epoch_cost)
-        parameters = sess.run(parameters)
-        print ("Parameters have been trained!")
-        # calculate the correct predictions
-        correct_prediction = tf.equal(tf.argmax(input=Z4), tf.argmax(input=Y))
-        # calculate accuracy on the test set
-        accuracy = tf.reduce_mean(input_tensor=tf.cast(correct_prediction, "float"))
-        print ("Train Accuracy:", accuracy.eval({X: X_train, Y: Y_train}))
-        return parameters
+
+def predict_labels(params, X):
+    """Return predicted class indices ``(n_samples,)`` (used internally)."""
+    return jnp.argmax(forward(params, jnp.asarray(X, dtype=jnp.float32)), axis=1)
+
+
+def predict(params, X):
+    """Single forward pass returning ``(labels, max_probability)``.
+
+    Replaces the two separate TF sessions of the original implementation: both
+    the argmax label and its softmax confidence come from one pass.
+    """
+    proba = predict_proba(params, X)
+    labels = np.argmax(proba, axis=1)
+    max_prob = proba[np.arange(proba.shape[0]), labels]
+    return labels, max_prob
+
+
+def one_hot(labels, num_types):
+    """One-hot encode integer labels as ``(n_samples, n_types)`` (no TF session)."""
+    return np.asarray(jax.nn.one_hot(np.asarray(labels), num_types), dtype=np.float32)

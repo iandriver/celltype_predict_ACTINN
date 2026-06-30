@@ -11,17 +11,51 @@ pip install .
 ```
 ## Requirements
 
-1. [tensorflow](https://www.tensorflow.org/install)
+1. [JAX](https://docs.jax.dev/en/latest/installation.html) (CPU by default; runs everywhere)
 2. [scanpy](https://icb-scanpy.readthedocs-hosted.com/en/latest/index.html)
+
+The model is a small MLP implemented in JAX — no TensorFlow dependency. On Apple
+Silicon you can optionally accelerate with the GPU via `pip install .[metal]`
+(installs `jax-metal`); the CPU path is used otherwise.
 
 ## Usage
 
-Celltype annotation from a reference dataset. There is a example human liver dataset in Training_data.zip. adata is a raw (not logged or normalized) adata object containing single cell data. The gene names in adata.var must have some overlap.
-```
+`adata` is a raw (not logged or normalized) AnnData object. Gene names in
+`adata.var` must overlap with the reference. There is an example human liver
+dataset in Training_data.zip.
+
+### One-off: train and predict in a single call
+
+```python
 import celltype_predict_ACTINN as ctp
 
 train_adata = 'Training_data/GSE185477_human_liver_all_good.h5ad'
 output_path = '/path/to/output_dir'
 
- adata, params = ctp.actinn_predict.celltype_predict_actinn(adata, train_adata,output_path ,train_label_name= 'Manual_Annotation',output_label_name='celltype_pred', output_h5ad=False)
- ```
+adata, params = ctp.celltype_predict_actinn(
+    adata, train_adata, output_path,
+    train_label_name='Manual_Annotation',
+    output_label_name='celltype_pred',
+    output_h5ad=False,
+)
+```
+
+### Reference mapping: train once, map many queries (fastest)
+
+Train a reference model a single time, save it, and reuse it to annotate any
+number of query datasets without retraining:
+
+```python
+import celltype_predict_ACTINN as ctp
+
+# Train once and cache to disk.
+model = ctp.train_reference(train_adata, train_label_name='Manual_Annotation')
+model.save('/path/to/liver_reference')          # writes .npz + .json
+
+# Later / elsewhere: load and annotate queries (no retraining).
+model = ctp.ReferenceModel.load('/path/to/liver_reference')
+adata, _ = ctp.predict(adata, model, output_label_name='celltype_pred')
+```
+
+Predicted labels are written to `adata.obs['celltype_pred']` and confidences to
+`adata.obs['celltype_pred_probability']`.

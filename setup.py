@@ -32,12 +32,21 @@ with open('HISTORY.rst') as history_file:
 '''
 requirements = [
     "numpy>=1.15",
+    "scipy>=1.7",
     "anndata>=0.6.22",
     "pandas>=1.3",
     "h5py",
     "scanpy>=1.8",
-    "tensorflow>=2.4.0"
+    "jax>=0.4.0",
+    "jaxlib>=0.4.0",
+    "optax>=0.1.5",
 ]
+
+extras_require = {
+    # Apple-silicon GPU acceleration (optional): pip install .[metal]
+    "metal": ["jax-metal"],
+    "test": ["pytest"],
+}
 
 
 author = 'Ian Driver'
@@ -62,6 +71,7 @@ setup(
     description="ACTINN based celltype prediction",
     python_requires='>=3.9',
     install_requires=requirements,
+    extras_require=extras_require,
     license="MIT license",
     include_package_data=True,
     keywords='single-cell',
